@@ -121,6 +121,20 @@ type C struct {
 	// SameValuePassthrough calls handler even when value is unchanged.
 	SameValuePassthrough bool
 
+	// AckTimeout bounds how long a remote write acknowledgement is
+	// held while the AsyncWrites handler confirms upstream. The Home
+	// app shows a working spinner while the ack is pending. State and
+	// events apply optimistically before the wait; the ack releases on
+	// confirmation, on this timeout (confirmation continues in the
+	// background), or immediately when a newer write supersedes this
+	// one. A handler error reverts the value if it is still current.
+	// Zero keeps the instant-ack AsyncWrites behavior.
+	AckTimeout time.Duration
+
+	// ackRelease is closed when a newer write supersedes the pending
+	// ack wait, so superseded writes acknowledge immediately.
+	ackRelease chan struct{}
+
 	// Stores which connected client has events enabled for this characteristic.
 	events map[string]bool
 
@@ -205,17 +219,68 @@ func (c *C) setValue(v interface{}, req *http.Request) (interface{}, int) {
 
 	if c.AsyncWrites && c.SetValueRequestFunc != nil && req != nil {
 		fn := c.SetValueRequestFunc
+		if c.AckTimeout <= 0 {
+			go func() {
+				start := time.Now()
+				if _, code := fn(newVal, req); code != 0 {
+					log.Info.Printf("async characteristic %d handler code %d after %s\n", c.Id, code, time.Since(start))
+				} else {
+					log.Debug.Printf("async characteristic %d handler took %s\n", c.Id, time.Since(start))
+				}
+			}()
+			return response, 0
+		}
+		// Bounded pending-ack: supersede any earlier ack wait, run the
+		// handler on its own goroutine, and hold only this request's
+		// acknowledgement until confirmation or the bound. Other
+		// characteristics and hub sessions are unaffected.
+		c.m.Lock()
+		if c.ackRelease != nil {
+			close(c.ackRelease)
+		}
+		release := make(chan struct{})
+		c.ackRelease = release
+		c.m.Unlock()
+		done := make(chan int, 1)
 		go func() {
 			start := time.Now()
-			if _, code := fn(newVal, req); code != 0 {
+			_, code := fn(newVal, req)
+			if code != 0 {
 				log.Info.Printf("async characteristic %d handler code %d after %s\n", c.Id, code, time.Since(start))
+				c.revertIfCurrent(newVal, oldVal, req)
 			} else {
 				log.Debug.Printf("async characteristic %d handler took %s\n", c.Id, time.Since(start))
 			}
+			done <- code
 		}()
+		timer := time.NewTimer(c.AckTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-release:
+			log.Debug.Printf("characteristic %d ack released: superseded\n", c.Id)
+		case <-timer.C:
+			log.Debug.Printf("characteristic %d ack released at bound %s, confirmation continues\n", c.Id, c.AckTimeout)
+		}
 	}
 
 	return response, 0
+}
+
+// revertIfCurrent restores oldVal after a failed confirmation, but
+// only if no newer write has superseded newVal meanwhile.
+func (c *C) revertIfCurrent(newVal, oldVal interface{}, req *http.Request) {
+	c.m.Lock()
+	if c.Val != newVal {
+		c.m.Unlock()
+		return
+	}
+	c.Val = oldVal
+	funcs := c.valUpdateFuncs
+	c.m.Unlock()
+	for _, fn := range funcs {
+		fn(c, oldVal, newVal, req)
+	}
 }
 
 // ValueRequest returns the value of C and a status code.
